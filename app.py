@@ -1,14 +1,86 @@
+import asyncio
+import os
 
 import streamlit as st
-from sentence_transformers import SentenceTransformer
-from src.vector_store import store_embeddings
+import pandas as pd
 import chromadb
+from dotenv import load_dotenv
+from openai import AsyncOpenAI
+from sentence_transformers import SentenceTransformer
 
+from src.vector_store import store_embeddings
 from src.ingest import load_documents
 from src.chunk import chunk_documents
 from src.hybrid_retrieval import hybrid_search
 from src.reranker import rerank_passages
 from src.llm_generation import generate_answer
+
+from ragas.embeddings import HuggingFaceEmbeddings
+from ragas.llms import llm_factory
+from ragas.metrics.collections import (
+    AnswerRelevancy,
+    ContextPrecisionWithoutReference,
+    Faithfulness,
+)
+
+load_dotenv()
+
+
+@st.cache_resource
+def get_embeddings():
+    # Local model, no event loop involved, safe to cache
+    return HuggingFaceEmbeddings(
+        model="sentence-transformers/all-MiniLM-L6-v2",
+        use_api=False,
+    )
+
+
+async def run_evaluation(question, answer, contexts):
+    api_key = os.getenv("GROQ_EVAL_API_KEY")
+    if not api_key:
+        raise ValueError("GROQ_EVAL_API_KEY missing from .env")
+
+    # Client is created inside the running loop and closed with it
+    async with AsyncOpenAI(
+        api_key=api_key,
+        base_url="https://api.groq.com/openai/v1",
+        timeout=120.0,
+        max_retries=2,
+    ) as client:
+        llm = llm_factory(
+            "openai/gpt-oss-120b",
+            provider="openai",
+            client=client,
+            temperature=0,
+            max_tokens=4096,
+        )
+
+        faithfulness = Faithfulness(llm=llm)
+        relevancy = AnswerRelevancy(llm=llm, embeddings=get_embeddings())
+        precision = ContextPrecisionWithoutReference(llm=llm)
+
+        # Sequential rather than gather, to be gentler on Groq rate limits
+        f = await faithfulness.ascore(
+            user_input=question,
+            response=answer,
+            retrieved_contexts=contexts,
+        )
+        r = await relevancy.ascore(
+            user_input=question,
+            response=answer,
+        )
+        p = await precision.ascore(
+            user_input=question,
+            response=answer,
+            retrieved_contexts=contexts,
+        )
+
+    return {
+        "faithfulness": f.value,
+        "answer_relevancy": r.value,
+        "context_precision": p.value,
+    }
+
 
 st.set_page_config(
     page_title="Lecture RAG System",
@@ -101,6 +173,11 @@ if st.button("Get Answer", key="get_answer") and query.strip():
                 st.warning("No relevant passages were found.")
             else:
                 answer = generate_answer(query, ranked_passages)
+                st.session_state["last_question"] = query
+                st.session_state["last_answer"] = answer
+                st.session_state["last_contexts"] = [
+                    p["text"] for p in ranked_passages
+                ]
 
                 st.subheader("Answer")
                 st.write(answer)
@@ -119,3 +196,36 @@ if st.button("Get Answer", key="get_answer") and query.strip():
 
         except Exception as e:
             st.error(f"An error occurred: {e}")
+
+st.divider()
+st.subheader("Evaluate Your Answer")
+
+if "last_answer" in st.session_state:
+
+    if st.button("Evaluate This Answer"):
+        with st.spinner("Calculating RAGAS scores..."):
+            try:
+                scores = asyncio.run(
+                    run_evaluation(
+                        st.session_state["last_question"],
+                        st.session_state["last_answer"],
+                        st.session_state["last_contexts"],
+                    )
+                )
+                st.session_state["last_scores"] = scores
+
+                st.success("Evaluation completed!")
+
+            except Exception as e:
+                import traceback
+                st.error(f"Evaluation failed: {e}")
+                st.code(traceback.format_exc())
+
+if "last_scores" in st.session_state:
+    scores = st.session_state["last_scores"]
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Faithfulness", f"{scores['faithfulness']:.3f}")
+    col2.metric("Answer Relevancy", f"{scores['answer_relevancy']:.3f}")
+    col3.metric("Context Precision", f"{scores['context_precision']:.3f}")
